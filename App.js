@@ -1,0 +1,552 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  ActivityIndicator, Alert, BackHandler, Image, Modal, Pressable, ScrollView, StatusBar,
+  StyleSheet, Text, TextInput, useColorScheme, View,
+} from 'react-native';
+import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
+import Ionicons from '@expo/vector-icons/Ionicons';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as Picker from 'expo-image-picker';
+import { Directory, File, Paths } from 'expo-file-system';
+import { extractTextFromImage, isSupported } from 'expo-text-extractor';
+import { canScheduleReminders, syncReminder } from './reminders';
+import {
+  blankTask, dateKey, draftFromText, emptyData, formatDue, isOverdue, makeId, monthDays, parseDate, reminderDate, validateTask,
+} from './planner.mjs';
+
+const storageKey = 'snapremind.planner.v1';
+const reminderOptions = [[null, 'None'], [0, 'At deadline'], [60, '1 hour before'], [1440, '1 day before']];
+const tabs = [
+  ['Today', 'home-outline'], ['Upcoming', 'calendar-outline'],
+  ['Tasks', 'list-outline'], ['Subjects', 'book-outline'],
+];
+const palettes = {
+  light: { bg: '#f5f6fb', panel: '#ffffff', text: '#202438', muted: '#596782', border: '#dce1ee',
+    accent: '#5545de', onAccent: '#fff', selected: '#ebe8fd', danger: '#a52726', overdue: '#feefed', subject: '#006c68' },
+  dark: { bg: '#11131c', panel: '#191d29', text: '#f0f1fb', muted: '#b0b8cd', border: '#363e52',
+    accent: '#b7a7ff', onAccent: '#20183c', selected: '#302748', danger: '#ffb0a9', overdue: '#3a2227', subject: '#81e2d8' },
+};
+
+export default function App() {
+  return <SafeAreaProvider><Planner /></SafeAreaProvider>;
+}
+
+function Planner() {
+  const systemTheme = useColorScheme();
+  const [data, setData] = useState(null);
+  const [loadError, setLoadError] = useState(false);
+  const [tab, setTab] = useState('Today');
+  const [screen, setScreen] = useState(null);
+  const [activeId, setActiveId] = useState(null);
+  const [draft, setDraft] = useState(blankTask);
+  const [photo, setPhoto] = useState(null);
+  const [viewImage, setViewImage] = useState(null);
+  const [subjectForm, setSubjectForm] = useState(null);
+  const [filter, setFilter] = useState(null);
+  const [showFilters, setShowFilters] = useState(false);
+  const [now, setNow] = useState(() => new Date());
+  const [selected, setSelected] = useState(() => dateKey(new Date()));
+  const [month, setMonth] = useState(() => parseDate(dateKey(new Date()).slice(0, 7) + '-01'));
+  const busy = useRef(false);
+  const saving = useRef(false);
+  const picking = useRef(false);
+  const [extracting, setExtracting] = useState(false);
+
+  useEffect(() => {
+    if (!screen) return;
+    const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      back();
+      return true;
+    });
+    return () => subscription.remove();
+  }, [screen, extracting]);
+
+  async function load() {
+    setLoadError(false);
+    try {
+      const saved = await AsyncStorage.getItem(storageKey);
+      setData(saved ? JSON.parse(saved) : emptyData);
+    } catch {
+      setLoadError(true);
+    }
+  }
+
+  useEffect(() => {
+    load();
+    const interval = setInterval(() => setNow(new Date()), 30000);
+    return () => clearInterval(interval);
+  }, []);
+
+  async function commit(change, reminderTask) {
+    if (busy.current) return false;
+    busy.current = true;
+    try {
+      const next = await change(data);
+      await AsyncStorage.setItem(storageKey, JSON.stringify(next));
+      setData(next);
+      if (reminderTask) {
+        try {
+          await syncReminder(reminderTask);
+        } catch {
+          Alert.alert('Could not update the device reminder', 'Your task changes were saved. Check notification settings and try saving again.');
+        }
+      }
+      return true;
+    } catch {
+      Alert.alert('Could not save changes', 'Please try again.');
+      return false;
+    } finally {
+      busy.current = false;
+    }
+  }
+
+  const theme = data?.theme ?? (systemTheme === 'dark' ? 'dark' : 'light');
+  const c = palettes[theme];
+  const today = dateKey(now);
+
+  function button(label, action, { icon, primary, danger, disabled } = {}) {
+    const color = primary ? c.onAccent : danger ? c.danger : c.accent;
+    return <Pressable accessibilityRole="button" disabled={disabled} onPress={action}
+      style={[styles.button, { backgroundColor: primary ? c.accent : c.panel,
+        borderColor: primary ? c.accent : c.border, opacity: disabled ? 0.45 : 1 }]}>
+      {icon && <Ionicons name={icon} size={19} color={color} />}
+      <Text style={{ color, fontWeight: '700', textAlign: 'center' }}>{label}</Text>
+    </Pressable>;
+  }
+
+  if (!data) return <SafeAreaView style={[styles.center, { backgroundColor: c.bg }]}>
+    {loadError ? button('Retry loading tasks', load) : <ActivityIndicator color={c.accent} />}
+  </SafeAreaView>;
+
+  const subjectName = (id) => data.subjects.find((subject) => subject.id === id)?.name ?? 'General';
+  const active = data.tasks.find((task) => task.id === activeId);
+  const sorted = [...data.tasks].sort((a, b) =>
+    (a.date || '9999').localeCompare(b.date || '9999') || a.time.localeCompare(b.time));
+  const visible = sorted.filter((task) => !filter || task.subject === filter);
+  const open = visible.filter((task) => !task.completed);
+  const overdue = open.filter((task) => isOverdue(task, now));
+  const dueToday = open.filter((task) => task.date === today && !isOverdue(task, now));
+  const next = open.filter((task) => task.date > today).slice(0, 3);
+
+  function updateTask(task) {
+    return commit((current) => ({ ...current, tasks: current.tasks.map((item) => item.id === task.id ? task : item) }), typeof task.reminder === 'number' ? task : null);
+  }
+
+  function openTask(task) {
+    setActiveId(task.id);
+    setScreen('details');
+  }
+
+  async function chooseImage(camera) {
+    if (picking.current || extracting) return;
+    picking.current = true;
+    try {
+      if (camera && !(await Picker.requestCameraPermissionsAsync()).granted) {
+        Alert.alert('Camera access is off', 'Allow camera access in Settings or import an image.');
+        return;
+      }
+      const pick = camera ? Picker.launchCameraAsync : Picker.launchImageLibraryAsync;
+      const result = await pick({ mediaTypes: ['images'], quality: 0.85 });
+      if (!result.canceled) setPhoto(result.assets[0]);
+    } catch {
+      Alert.alert('Could not open image', 'Try another photo or add a task manually.');
+    } finally {
+      picking.current = false;
+    }
+  }
+
+  async function reviewImage(extract) {
+    if (!photo || picking.current || extracting) return;
+    setExtracting(true);
+    try {
+      const lines = extract ? await extractTextFromImage(photo.uri) : [];
+      const draft = draftFromText(lines.flatMap((line) => line.split(/\r?\n/)), data.subjects);
+      setDraft(draft);
+      setScreen('review');
+      if (extract && !draft.notes) Alert.alert('No readable text found', 'Enter the details from the attached image.');
+    } catch {
+      Alert.alert('Could not read the image', 'Try a clearer image or choose Enter details manually.');
+    } finally {
+      setExtracting(false);
+    }
+  }
+
+  async function saveTask() {
+    if (saving.current || busy.current) return;
+    saving.current = true;
+    try {
+      await saveDraft();
+    } finally {
+      saving.current = false;
+    }
+  }
+
+  async function saveDraft() {
+    const error = validateTask(draft);
+    if (error) { Alert.alert('Check task details', error); return; }
+    const task = { ...draft, title: draft.title.trim(), notes: draft.notes.trim(), id: draft.id ?? makeId() };
+    if (!task.completed && typeof task.reminder === 'number') {
+      if (!(reminderDate(task)?.getTime() > Date.now())) {
+        Alert.alert('Choose a future reminder', 'Change the deadline or select a later reminder.');
+        return;
+      }
+      try {
+        if (!(await canScheduleReminders())) {
+          Alert.alert('Notification access is off', 'Enable notifications in Settings or choose None to save without a reminder.');
+          return;
+        }
+      } catch {
+        Alert.alert('Could not check notification settings', 'Try again or choose None to save without a reminder.');
+        return;
+      }
+    }
+    let copied;
+    const saved = await commit((current) => {
+      if (screen === 'review' && photo) {
+        const directory = new Directory(Paths.document, 'announcements');
+        directory.create({ idempotent: true, intermediates: true });
+        const source = new File(photo.uri);
+        const extension = /^\.[a-z0-9]+$/i.test(source.extension) ? source.extension : '.jpg';
+        const destination = new File(directory, task.id + extension);
+        source.copy(destination);
+        copied = destination;
+        task.image = destination.uri;
+      }
+      const tasks = draft.id
+        ? current.tasks.map((item) => item.id === task.id ? task : item)
+        : [...current.tasks, task];
+      return { ...current, tasks };
+    }, typeof task.reminder === 'number' || (screen === 'edit' && typeof active?.reminder === 'number') ? task : null);
+    if (saved) {
+      setPhoto(null);
+      openTask(task);
+    } else if (copied) {
+      try { copied.delete(); } catch { /* The task changes were not saved. */ }
+    }
+  }
+
+  function deleteTask(task) {
+    Alert.alert('Delete this task?', task.title, [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Delete', style: 'destructive', onPress: async () => {
+        if (await commit((current) => ({ ...current, tasks: current.tasks.filter((item) => item.id !== task.id) }), typeof task.reminder === 'number' ? { ...task, completed: true } : null)) {
+          if (task.image) {
+            try { new File(task.image).delete(); } catch { /* The attachment may already be missing. */ }
+          }
+          setScreen(null);
+        }
+      } },
+    ]);
+  }
+
+  async function saveSubject() {
+    const name = subjectForm.trim();
+    if (!name || data.subjects.some((subject) => subject.name.toLowerCase() === name.toLowerCase())) {
+      Alert.alert('Enter a unique subject name');
+      return;
+    }
+    const subject = { id: makeId(), name };
+    if (await commit((current) => ({ ...current, subjects: [...current.subjects, subject] }))) {
+      if (screen) setDraft((current) => ({ ...current, subject: subject.id }));
+      setSubjectForm(null);
+    }
+  }
+
+  const panel = { backgroundColor: c.panel, borderColor: c.border };
+  const title = (value) => <Text accessibilityRole="header" style={[styles.title, { color: c.text }]}>{value}</Text>;
+  const muted = (value) => <Text style={{ color: c.muted, lineHeight: 20 }}>{value}</Text>;
+  const heading = (value) => <Text accessibilityRole="header" style={[styles.heading, { color: c.text }]}>{value}</Text>;
+
+  function row(task) {
+    const late = !task.completed && isOverdue(task, now);
+    return <View key={task.id} style={[styles.card, styles.row, panel, late && {
+      backgroundColor: c.overdue, borderColor: c.overdue,
+    }]}>
+      <Pressable accessibilityRole="checkbox" accessibilityState={{ checked: task.completed }}
+        accessibilityLabel={task.title} style={styles.checkbox} onPress={() => updateTask({ ...task, completed: !task.completed })}>
+        <Ionicons size={24} color={task.completed ? c.accent : late ? c.danger : c.muted}
+          name={task.completed ? 'checkbox' : 'square-outline'} />
+      </Pressable>
+      <Pressable accessibilityRole="button" onPress={() => openTask(task)} style={styles.taskText}>
+        <Text style={{ color: late ? c.danger : c.subject, fontSize: 13 }}>{subjectName(task.subject)}</Text>
+        <Text style={[styles.heading, { color: c.text, textDecorationLine: task.completed ? 'line-through' : 'none' }]}>{task.title}</Text>
+        {muted(formatDue(task))}
+      </Pressable>
+    </View>;
+  }
+
+  function section(label, tasks, fallback) {
+    return <View style={styles.section}>
+      <View style={styles.between}>{heading(label)}{muted(tasks.length + (tasks.length === 1 ? ' task' : ' tasks'))}</View>
+      {tasks.length ? tasks.map(row) : muted(fallback)}
+    </View>;
+  }
+
+  function subjectOptions(value, onSelect, all = false) {
+    const options = all ? [{ id: null, name: 'All subjects + General' }, ...data.subjects] : data.subjects;
+    return <View style={styles.chips}>{options.map((subject) =>
+      <Pressable key={subject.id ?? 'all'} accessibilityRole="button" accessibilityState={{ selected: value === subject.id }}
+        onPress={() => onSelect(subject.id)} style={[styles.chip, panel, value === subject.id && { backgroundColor: c.selected }]}>
+        <Text style={{ color: value === subject.id ? c.accent : c.text }}>{subject.name}</Text>
+      </Pressable>)}</View>;
+  }
+
+  function filterControl() {
+    if (data.subjects.length === 1) return null;
+    return <View style={styles.section}>
+      {button(filter ? subjectName(filter) : 'All subjects + General', () => setShowFilters(!showFilters),
+        { icon: showFilters ? 'chevron-up' : 'filter-outline' })}
+      {showFilters && subjectOptions(filter, (value) => { setFilter(value); setShowFilters(false); }, true)}
+    </View>;
+  }
+
+  function input(label, value, onChangeText, options = {}) {
+    return <View style={styles.field}>
+      <Text style={{ color: c.muted, fontWeight: '600' }}>{label}</Text>
+      <TextInput {...options} accessibilityLabel={label} value={value} onChangeText={onChangeText}
+        placeholderTextColor={c.muted} keyboardAppearance={theme}
+        style={[styles.input, panel, { color: c.text }, options.multiline && styles.multiline]} />
+    </View>;
+  }
+
+  function draftInput(label, field, options) {
+    return input(label, draft[field], (value) => setDraft((current) => ({ ...current, [field]: value })), options);
+  }
+
+  function changeMonth(delta) {
+    const target = new Date(month.getFullYear(), month.getMonth() + delta, 1);
+    setMonth(target);
+    setSelected(dateKey(target));
+  }
+
+  function calendar() {
+    const marked = new Set(visible.map((task) => task.date));
+    return <View style={[styles.card, panel]}>
+      <View style={styles.between}>
+        {button('Previous', () => changeMonth(-1), { icon: 'chevron-back' })}
+        <Text style={[styles.heading, { color: c.text, textAlign: 'center', flex: 1 }]}>
+          {month.toLocaleDateString(undefined, { month: 'long', year: 'numeric' })}
+        </Text>
+        {button('Next', () => changeMonth(1), { icon: 'chevron-forward' })}
+      </View>
+      <View style={styles.week}>{['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'].map((day) =>
+        <Text key={day} style={[styles.dayLabel, { color: c.muted }]}>{day}</Text>)}</View>
+      <View style={styles.grid}>{monthDays(month).map((day, i) => {
+        if (!day) return <View key={i} style={styles.day} />;
+        const key = dateKey(day);
+        return <Pressable key={key} accessibilityRole="button" accessibilityState={{ selected: selected === key }}
+          accessibilityLabel={day.toLocaleDateString(undefined, { dateStyle: 'full' }) + (marked.has(key) ? ', has tasks' : '')}
+          onPress={() => setSelected(key)} style={[styles.day, { borderColor: key === today ? c.accent : 'transparent',
+            backgroundColor: selected === key ? c.selected : 'transparent' }]}>
+          <Text style={{ color: selected === key ? c.accent : c.text }}>{day.getDate()}</Text>
+          <View style={[styles.dot, { backgroundColor: marked.has(key) ? c.accent : 'transparent' }]} />
+        </Pressable>;
+      })}</View>
+    </View>;
+  }
+
+  function back() {
+    if (picking.current || extracting || busy.current || saving.current) return;
+    if (screen === 'review') setScreen('capture');
+    else if (screen === 'edit') setScreen('details');
+    else {
+      setPhoto(null);
+      setScreen(null);
+    }
+  }
+
+  function content() {
+    if (screen === 'capture') return <>
+      {title('Capture task')}
+      {muted('Choose a screenshot or take a photo of an announcement.')}
+      <View style={styles.actions}>
+        <View style={styles.grow}>{button('Import image', () => chooseImage(false), { icon: 'images-outline' })}</View>
+        <View style={styles.grow}>{button('Take photo', () => chooseImage(true), { icon: 'camera-outline' })}</View>
+      </View>
+      {!!photo && <Image source={{ uri: photo.uri }} resizeMode="contain" accessibilityLabel="Selected announcement"
+        style={[styles.photo, panel]} />}
+      {isSupported && button(extracting ? 'Reading image...' : 'Extract text', () => reviewImage(true),
+        { primary: true, disabled: !photo || extracting })}
+      {button('Enter details manually', () => reviewImage(false), { primary: !isSupported, disabled: !photo || extracting })}
+    </>;
+
+    if (['new', 'review', 'edit'].includes(screen)) return <>
+      {title({ new: 'New task', review: 'Review task', edit: 'Edit task' }[screen])}
+      {screen === 'review' && <>
+        {muted('Check the suggested details against the attached announcement, then fill in anything missing.')}
+        <Pressable accessibilityRole="button" accessibilityLabel="View announcement" onPress={() => setViewImage(photo.uri)}>
+          <Image source={{ uri: photo.uri }} resizeMode="contain" style={[styles.thumbnail, panel]} />
+        </Pressable>
+      </>}
+      {draftInput('Task title', 'title', { placeholder: 'e.g. Submit UI wireframes', maxLength: 200 })}
+      {heading('Subject')}
+      {subjectOptions(draft.subject, (subject) => setDraft((current) => ({ ...current, subject })))}
+      {button('Add subject', () => setSubjectForm(''), { icon: 'add-outline' })}
+      <View style={styles.actions}>
+        {draftInput('Due date (optional)', 'date', { placeholder: 'YYYY-MM-DD', maxLength: 10 })}
+        {draftInput('Time (optional)', 'time', { placeholder: 'HH:MM', maxLength: 5 })}
+      </View>
+      {heading('Remind me')}
+      <View style={styles.chips}>{reminderOptions.map(([offset, label]) => {
+        const checked = (draft.reminder ?? null) === offset;
+        const disabled = offset !== null && (!draft.date || !draft.time);
+        return <Pressable key={label} accessibilityRole="button" accessibilityState={{ selected: checked, disabled }}
+          disabled={disabled} onPress={() => setDraft((current) => ({ ...current, reminder: offset }))}
+          style={[styles.chip, panel, checked && { backgroundColor: c.selected }, disabled && { opacity: 0.45 }]}>
+          <Text style={{ color: checked ? c.accent : c.text }}>{label}</Text>
+        </Pressable>;
+      })}</View>
+      {(!draft.date || !draft.time) && muted('Enter a due date and time to set a reminder.')}
+      {draftInput('Notes (optional)', 'notes', { placeholder: 'Add details', multiline: true, maxLength: 4000 })}
+      {button('Save task', saveTask, { primary: true })}
+    </>;
+
+    if (screen === 'details' && active) return <>
+      {title(active.title)}
+      {muted(active.completed ? 'Completed' : isOverdue(active, now) ? 'Overdue' : 'Open')}
+      <View style={[styles.card, panel]}>
+        {heading('Subject')}{muted(subjectName(active.subject))}
+        {heading('Due date')}{muted(formatDue(active))}
+        {!!reminderDate(active) && !active.completed && <>
+          {heading('Reminder')}
+          {muted(reminderDate(active).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }))}
+        </>}
+        {!!active.notes && <>{heading('Notes')}<Text style={{ color: c.text }}>{active.notes}</Text></>}
+      </View>
+      {!!active.image && button('Open original announcement', () => setViewImage(active.image), { icon: 'image-outline' })}
+      {button(active.completed ? 'Reopen task' : 'Mark completed',
+        () => updateTask({ ...active, completed: !active.completed }), { primary: true })}
+      {button('Edit task', () => { setDraft({ ...active }); setScreen('edit'); })}
+      {button('Delete task', () => deleteTask(active), { danger: true })}
+    </>;
+
+    if (tab === 'Today') return <>
+      {title('Your day, in focus.')}
+      {muted(now.toLocaleDateString(undefined, { dateStyle: 'full' }) + ' \u00b7 ' + (overdue.filter((task) => task.date === today).length + dueToday.length) + ' due today')}
+      <View style={styles.actions}>
+        <View style={styles.grow}>{button('Scan image', () => { setPhoto(null); setScreen('capture'); }, { icon: 'camera-outline', primary: true })}</View>
+        <View style={styles.grow}>{button('Add task', () => { setDraft({ ...blankTask }); setScreen('new'); }, { icon: 'add-outline' })}</View>
+      </View>
+      {filterControl()}
+      {section('Needs attention', overdue, 'No overdue tasks.')}
+      {section('Today', dueToday, 'Nothing due today.')}
+      {section('Next up', next, 'No upcoming deadlines.')}
+      {button('View calendar', () => { setTab('Upcoming'); setShowFilters(false); }, { icon: 'calendar-outline' })}
+    </>;
+
+    if (tab === 'Upcoming') return <>
+      {title('Upcoming')}
+      {filterControl()}
+      {calendar()}
+      {section(parseDate(selected).toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' }),
+        visible.filter((task) => task.date === selected), 'No tasks on this date.')}
+    </>;
+
+    if (tab === 'Tasks') return <>
+      {title('All tasks')}
+      {muted(sorted.filter((task) => !task.completed).length + ' open')}
+      {data.subjects.map((subject) => {
+        const tasks = sorted.filter((task) => task.subject === subject.id);
+        return tasks.length ? <View key={subject.id}>{section(subject.name, tasks)}</View> : null;
+      })}
+      {!sorted.length && muted('Add your first task from Today.')}
+    </>;
+
+    return <>
+      {title('Subjects')}
+      {muted('General is available for personal tasks.')}
+      {data.subjects.map((subject) => <View key={subject.id} style={[styles.card, panel]}>
+        {heading(subject.name)}
+        {muted(data.tasks.filter((task) => task.subject === subject.id).length + ' saved')}
+      </View>)}
+      {button('Add subject', () => setSubjectForm(''), { icon: 'add-outline', primary: true })}
+    </>;
+  }
+
+  return <SafeAreaView style={{ flex: 1, backgroundColor: c.bg }}>
+    <StatusBar barStyle={theme === 'dark' ? 'light-content' : 'dark-content'} />
+    <View style={styles.shell}>
+      <View style={[styles.between, styles.header]}>
+        {screen ? button('Back', back, { icon: 'chevron-back' }) : <View style={styles.brand}>
+          <View style={[styles.logo, { backgroundColor: c.accent }]}><Ionicons name="checkmark" size={20} color={c.onAccent} /></View>
+          <Text style={[styles.brandName, { color: c.text }]}>SnapRemind</Text>
+        </View>}
+        <Pressable accessibilityRole="button" accessibilityLabel={theme === 'dark' ? 'Use light theme' : 'Use dark theme'}
+          onPress={() => commit((current) => ({ ...current, theme: theme === 'dark' ? 'light' : 'dark' }))}
+          style={[styles.theme, { backgroundColor: c.panel }]}>
+          <Ionicons name={theme === 'dark' ? 'sunny-outline' : 'moon-outline'} size={21} color={c.muted} />
+        </Pressable>
+      </View>
+      <ScrollView key={screen ?? tab} keyboardShouldPersistTaps="handled" contentContainerStyle={styles.body}>
+        {content()}
+      </ScrollView>
+      {!screen && <View style={[styles.nav, panel]}>
+        {tabs.map(([name, icon]) => <Pressable key={name} accessibilityRole="tab"
+          accessibilityState={{ selected: tab === name }} onPress={() => { setTab(name); setShowFilters(false); }}
+          style={[styles.tab, tab === name && { backgroundColor: c.selected }]}>
+          <Ionicons name={icon} size={22} color={tab === name ? c.accent : c.muted} />
+          <Text style={{ color: tab === name ? c.accent : c.muted, fontSize: 12 }}>{name}</Text>
+        </Pressable>)}
+      </View>}
+    </View>
+    <Modal visible={subjectForm !== null} transparent animationType="fade" onRequestClose={() => setSubjectForm(null)}>
+      <View style={styles.scrim}><View style={[styles.dialog, panel]}>
+        {heading('Add subject')}
+        {input('Subject name', subjectForm ?? '', setSubjectForm, { maxLength: 80, autoFocus: true })}
+        {button('Save subject', saveSubject, { primary: true })}
+        {button('Cancel', () => setSubjectForm(null))}
+      </View></View>
+    </Modal>
+    <Modal visible={!!viewImage} onRequestClose={() => setViewImage(null)}>
+      <SafeAreaView style={[styles.imageModal, { backgroundColor: c.bg }]}>
+        {button('Close image', () => setViewImage(null), { icon: 'close' })}
+        {!!viewImage && <Image accessibilityLabel="Original announcement" source={{ uri: viewImage }}
+          resizeMode="contain" style={styles.grow} onError={() => {
+            setViewImage(null);
+            Alert.alert('Could not open the attachment');
+          }} />}
+      </SafeAreaView>
+    </Modal>
+  </SafeAreaView>;
+}
+
+const styles = StyleSheet.create({
+  center: { flex: 1, alignItems: 'center', justifyContent: 'center' },
+  shell: { flex: 1, width: '100%', maxWidth: 560, alignSelf: 'center' },
+  header: { paddingHorizontal: 24, paddingTop: 8, paddingBottom: 6 },
+  body: { padding: 24, paddingTop: 14, gap: 14 },
+  between: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
+  brand: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  logo: { width: 32, height: 32, borderRadius: 12, alignItems: 'center', justifyContent: 'center' },
+  brandName: { fontSize: 21, fontWeight: '700' },
+  theme: { width: 44, height: 44, borderRadius: 22, alignItems: 'center', justifyContent: 'center' },
+  title: { fontSize: 30, fontWeight: '800', letterSpacing: -0.6 },
+  heading: { fontSize: 16, fontWeight: '700' },
+  actions: { flexDirection: 'row', gap: 10 },
+  grow: { flex: 1 },
+  button: { minHeight: 48, paddingVertical: 10, paddingHorizontal: 10, borderWidth: 1, borderRadius: 16,
+    alignItems: 'center', justifyContent: 'center', flexDirection: 'row', gap: 6 },
+  section: { gap: 8 },
+  card: { padding: 14, borderWidth: 1, borderRadius: 20, gap: 8 },
+  row: { flexDirection: 'row', alignItems: 'center', paddingLeft: 8 },
+  checkbox: { width: 48, minHeight: 48, alignItems: 'center', justifyContent: 'center' },
+  taskText: { flex: 1, gap: 3, paddingVertical: 3 },
+  nav: { flexDirection: 'row', padding: 8, gap: 3, borderTopWidth: 1 },
+  tab: { flex: 1, minHeight: 55, alignItems: 'center', justifyContent: 'center', gap: 4, borderRadius: 15 },
+  field: { flexGrow: 1, flexBasis: 0, gap: 5 },
+  input: { minHeight: 48, padding: 12, borderWidth: 1, borderRadius: 12, fontSize: 16 },
+  multiline: { minHeight: 95, textAlignVertical: 'top' },
+  chips: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
+  chip: { paddingHorizontal: 12, paddingVertical: 12, borderWidth: 1, borderRadius: 14 },
+  week: { flexDirection: 'row', paddingTop: 8 },
+  dayLabel: { width: '14.2857%', textAlign: 'center', fontWeight: '700' },
+  grid: { flexDirection: 'row', flexWrap: 'wrap' },
+  day: { width: '14.2857%', minHeight: 43, borderRadius: 9, borderWidth: 1,
+    justifyContent: 'center', alignItems: 'center', gap: 3 },
+  dot: { width: 4, height: 4, borderRadius: 2 },
+  photo: { width: '100%', height: 270, borderRadius: 16 },
+  thumbnail: { width: '100%', height: 150, borderRadius: 16 },
+  imageModal: { flex: 1, padding: 16 },
+  scrim: { flex: 1, backgroundColor: '#0007', justifyContent: 'center', padding: 24 },
+  dialog: { padding: 20, borderRadius: 20, borderWidth: 1, gap: 12, width: '100%', maxWidth: 450, alignSelf: 'center' },
+});
