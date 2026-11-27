@@ -13,6 +13,18 @@ npx expo run:android
 
 Use a native build for on-device OCR. On Android, Google Play Services may need an internet connection to download the text recognition model on first use. For local setup, see the [Expo Android build guide](https://docs.expo.dev/guides/local-app-development/).
 
+## Test image capture
+
+Run `node --test planner.test.mjs` to check the draft parser. On Android, test these cases with a native build:
+
+| Case | Expected result |
+| --- | --- |
+| Import a screenshot and take a photo of a clear announcement | Both show a preview. An explicit deadline such as `Due: December 8, 2026 at 11:59 PM` fills the date and sets the time to `23:59`. Use a future date if testing a reminder. |
+| Import an announcement with a date and unrelated office hours on a separate line | The date is suggested and the time stays blank. Enter the time in **Review task** if needed. |
+| Try a blank image or deny camera access | A blank image can go to manual review. Denying camera access still allows image import. |
+| Temporarily enable **Don't keep activities** in Android Developer options and return from the image picker | The selected preview is restored. Turn the setting off after this check. |
+| Confirm the draft, save it, and restart the app | **Open original announcement** still opens the selected image from the saved task. |
+
 ## Demo flow
 
 1. Create a subject such as Mobile App Development.

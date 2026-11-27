@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  ActivityIndicator, Alert, BackHandler, Image, Modal, Pressable, ScrollView, StatusBar,
+  ActivityIndicator, Alert, BackHandler, Image, Modal, Platform, Pressable, ScrollView, StatusBar,
   StyleSheet, Text, TextInput, useColorScheme, View,
 } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
@@ -34,12 +34,14 @@ export default function App() {
 function Planner() {
   const systemTheme = useColorScheme();
   const [data, setData] = useState(null);
+  const loaded = data !== null;
   const [loadError, setLoadError] = useState(false);
   const [tab, setTab] = useState('Today');
   const [screen, setScreen] = useState(null);
   const [activeId, setActiveId] = useState(null);
   const [draft, setDraft] = useState(blankTask);
   const [photo, setPhoto] = useState(null);
+  const [captureError, setCaptureError] = useState('');
   const [viewImage, setViewImage] = useState(null);
   const [subjectForm, setSubjectForm] = useState(null);
   const [filter, setFilter] = useState(null);
@@ -50,6 +52,7 @@ function Planner() {
   const busy = useRef(false);
   const saving = useRef(false);
   const picking = useRef(false);
+  const reading = useRef(false);
   const [extracting, setExtracting] = useState(false);
 
   useEffect(() => {
@@ -59,7 +62,7 @@ function Planner() {
       return true;
     });
     return () => subscription.remove();
-  }, [screen, extracting]);
+  }, [screen]);
 
   async function load() {
     setLoadError(false);
@@ -76,6 +79,27 @@ function Planner() {
     const interval = setInterval(() => setNow(new Date()), 30000);
     return () => clearInterval(interval);
   }, []);
+
+  useEffect(() => {
+    if (Platform.OS !== 'android' || !loaded) return;
+    let mounted = true;
+    Picker.getPendingResultAsync().then((result) => {
+      if (!mounted || !result || picking.current) return;
+      if ('code' in result) {
+        setCaptureError('Android could not restore the selected image. Choose it again.');
+        setScreen('capture');
+      } else if (!result.canceled && result.assets[0]) {
+        setPhoto(result.assets[0]);
+        setScreen('capture');
+      }
+    }).catch(() => {
+      if (mounted && !picking.current) {
+        setCaptureError('Could not recover the selected image. Choose it again.');
+        setScreen('capture');
+      }
+    });
+    return () => { mounted = false; };
+  }, [loaded]);
 
   async function commit(change, reminderTask) {
     if (busy.current) return false;
@@ -138,35 +162,39 @@ function Planner() {
   }
 
   async function chooseImage(camera) {
-    if (picking.current || extracting) return;
+    if (picking.current || reading.current) return;
     picking.current = true;
+    setCaptureError('');
     try {
       if (camera && !(await Picker.requestCameraPermissionsAsync()).granted) {
-        Alert.alert('Camera access is off', 'Allow camera access in Settings or import an image.');
+        setCaptureError('Camera access is off. Import an image or allow camera access in Settings.');
         return;
       }
       const pick = camera ? Picker.launchCameraAsync : Picker.launchImageLibraryAsync;
       const result = await pick({ mediaTypes: ['images'], quality: 0.85 });
-      if (!result.canceled) setPhoto(result.assets[0]);
+      if (!result.canceled && result.assets[0]) setPhoto(result.assets[0]);
     } catch {
-      Alert.alert('Could not open image', 'Try another photo or add a task manually.');
+      setCaptureError('Could not open the image. Try another photo or add a task from Today.');
     } finally {
       picking.current = false;
     }
   }
 
   async function reviewImage(extract) {
-    if (!photo || picking.current || extracting) return;
+    if (!photo || picking.current || reading.current) return;
+    reading.current = true;
+    setCaptureError('');
     setExtracting(true);
     try {
       const lines = extract ? await extractTextFromImage(photo.uri) : [];
-      const draft = draftFromText(lines.flatMap((line) => line.split(/\r?\n/)), data.subjects);
-      setDraft(draft);
+      const nextDraft = draftFromText(lines.flatMap((line) => line.split(/\r?\n/)), data.subjects);
+      setDraft(nextDraft);
       setScreen('review');
-      if (extract && !draft.notes) Alert.alert('No readable text found', 'Enter the details from the attached image.');
+      if (extract && !nextDraft.notes) Alert.alert('No readable text found', 'Enter the details from the attached image.');
     } catch {
-      Alert.alert('Could not read the image', 'Try a clearer image or choose Enter details manually.');
+      setCaptureError('Could not read text. Try a clearer image or enter the task details manually.');
     } finally {
+      reading.current = false;
       setExtracting(false);
     }
   }
@@ -208,8 +236,8 @@ function Planner() {
         const source = new File(photo.uri);
         const extension = /^\.[a-z0-9]+$/i.test(source.extension) ? source.extension : '.jpg';
         const destination = new File(directory, task.id + extension);
-        source.copy(destination);
         copied = destination;
+        source.copy(destination);
         task.image = destination.uri;
       }
       const tasks = draft.id
@@ -346,11 +374,12 @@ function Planner() {
   }
 
   function back() {
-    if (picking.current || extracting || busy.current || saving.current) return;
+    if (picking.current || reading.current || busy.current || saving.current) return;
     if (screen === 'review') setScreen('capture');
     else if (screen === 'edit') setScreen('details');
     else {
       setPhoto(null);
+      setCaptureError('');
       setScreen(null);
     }
   }
@@ -360,11 +389,16 @@ function Planner() {
       {title('Capture task')}
       {muted('Choose a screenshot or take a photo of an announcement.')}
       <View style={styles.actions}>
-        <View style={styles.grow}>{button('Import image', () => chooseImage(false), { icon: 'images-outline' })}</View>
-        <View style={styles.grow}>{button('Take photo', () => chooseImage(true), { icon: 'camera-outline' })}</View>
+        <View style={styles.grow}>{button('Import image', () => chooseImage(false), { icon: 'images-outline', disabled: extracting })}</View>
+        <View style={styles.grow}>{button('Take photo', () => chooseImage(true), { icon: 'camera-outline', disabled: extracting })}</View>
       </View>
       {!!photo && <Image source={{ uri: photo.uri }} resizeMode="contain" accessibilityLabel="Selected announcement"
-        style={[styles.photo, panel]} />}
+        style={[styles.photo, panel]} onError={() => {
+          setCaptureError('Could not preview this image. Try choosing it again or pick another image.');
+        }} />}
+      {!!captureError && <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={{ color: c.danger }}>
+        {captureError}
+      </Text>}
       {isSupported && button(extracting ? 'Reading image...' : 'Extract text', () => reviewImage(true),
         { primary: true, disabled: !photo || extracting })}
       {button('Enter details manually', () => reviewImage(false), { primary: !isSupported, disabled: !photo || extracting })}

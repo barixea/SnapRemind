@@ -52,30 +52,63 @@ export function monthDays(month) {
 }
 
 const monthNames = 'January February March April May June July August September October November December'.split(' ');
+const deadlineMarker = String.raw`\b(?:(?:due(?:[ \t]+date)?|deadline)(?:[ \t]+(?:is|on|by))*|submit[ \t]+on|by)\b`;
+const explicitDate = String.raw`(?:\d{4}-\d{2}-\d{2}|[a-z]+\.?[ \t]+\d{1,2},?[ \t]+\d{4})\b`;
+const timePrefix = /^(?:[ \t]*(?:,[ \t]*)?(?:at\b[ \t]*|[ \t]+)|[ \t]*\n[ \t]*(?:at\b|(?:due[ \t]+)?time[ \t]*:)[ \t]*)/i;
+
+function deadlineDate(value) {
+  if (/^\d/.test(value)) return dateKey(parseDate(value)) === value ? value : '';
+  const [, month, day, year] = value.match(/^([a-z]+)\.?[ \t]+(\d{1,2}),?[ \t]+(\d{4})$/i);
+  const monthLabel = month.toLowerCase();
+  const index = monthNames.findIndex((name) => name.toLowerCase() === monthLabel ||
+    name.slice(0, 3).toLowerCase() === monthLabel || (name === 'September' && monthLabel === 'sept'));
+  if (index < 0) return '';
+  const key = year + '-' + String(index + 1).padStart(2, '0') + '-' + day.padStart(2, '0');
+  return dateKey(parseDate(key)) === key ? key : '';
+}
+
+function deadlineTime(value) {
+  const prefix = value.match(timePrefix);
+  if (!prefix) return '';
+  const clock = value.slice(prefix[0].length).trimStart()
+    .match(/^(\d{1,2})(?::([0-5]\d))?(?![:\d])[ \t]*([ap]\.?[ \t]*m\b\.?)?/i);
+  if (!clock || (!clock[2] && !clock[3])) return '';
+  const hour = Number(clock[1]);
+  if (clock[3] ? hour < 1 || hour > 12 : hour > 23) return '';
+  const normalizedHour = clock[3]
+    ? hour % 12 + (clock[3][0].toLowerCase() === 'p' ? 12 : 0)
+    : hour;
+  return String(normalizedHour).padStart(2, '0') + ':' + (clock[2] ?? '00');
+}
 
 export function draftFromText(lines, subjects) {
-  const text = lines.join('\n').trim();
-  const subject = subjects.find((item) => item.id !== general.id &&
-    lines.some((line) => line.trim().toLowerCase() === item.name.toLowerCase()));
-  const due = text.match(/\b(?:deadline|due|by|submit on)\b[\s:,-]*([^\n]*(?:\n[^\n]*)?)/i)?.[1] ?? '';
-  const iso = due.match(/\b\d{4}-\d{2}-\d{2}\b/);
-  const named = due.match(/\b([a-z]+)\s+(\d{1,2}),?\s+(\d{4})\b/i);
-  const monthIndex = named ? monthNames.findIndex((month) =>
-    month.toLowerCase() === named[1].toLowerCase() ||
-    month.slice(0, 3).toLowerCase() === named[1].toLowerCase()) : -1;
-  const proposedDate = iso?.[0] ?? (monthIndex >= 0
-    ? named[3] + '-' + String(monthIndex + 1).padStart(2, '0') + '-' + named[2].padStart(2, '0') : '');
-  const date = proposedDate && dateKey(parseDate(proposedDate)) === proposedDate ? proposedDate : '';
-  const clock = date ? due.match(/\b(\d{1,2}):([0-5]\d)\s*(AM\b|PM\b)?/i) : null;
-  const hour = clock ? Number(clock[1]) : -1;
-  const period = clock?.[3]?.toUpperCase();
-  const validHour = period ? hour >= 1 && hour <= 12 : hour >= 0 && hour <= 23;
-  const time = clock && validHour
-    ? String(period ? hour % 12 + (period === 'PM' ? 12 : 0) : hour).padStart(2, '0') + ':' + clock[2] : '';
-  const title = lines.map((line) => line.trim()).find((line) => line &&
-    !subjects.some((item) => line.toLowerCase() === item.name.toLowerCase()) &&
-    !/^(deadline|due\b|submit\s+by\b|announcement\s*$)/i.test(line));
-  return { ...blankTask, title: title?.slice(0, 200) ?? '', subject: subject?.id ?? general.id,
+  const rows = lines.map((line) => line.trim()).filter(Boolean);
+  const text = rows.join('\n');
+  const subjectLabels = rows.map((row) => row.replace(/^(?:subject|course)\s*:\s*/i, '').toLowerCase());
+  const subject = subjects.find((item) => item.id !== general.id && subjectLabels.includes(item.name.toLowerCase()));
+  const deadline = new RegExp(deadlineMarker + String.raw`[\s:,\u2013\u2014-]*(` + explicitDate + ')', 'gi');
+  const timesByDate = new Map();
+  const deadlineValues = new Set();
+  for (const match of text.matchAll(deadline)) {
+    const date = deadlineDate(match[1]);
+    if (!date) continue;
+    const time = deadlineTime(text.slice(match.index + match[0].length));
+    const times = timesByDate.get(date) ?? new Set();
+    if (time) times.add(time);
+    timesByDate.set(date, times);
+    deadlineValues.add(match[1]);
+  }
+
+  const date = timesByDate.size === 1 ? timesByDate.keys().next().value : '';
+  const times = timesByDate.get(date);
+  const time = times?.size === 1 ? times.values().next().value : '';
+  const labeledTitle = rows.find((row) => /^(?:task|assignment|title)\s*:\s*\S/i.test(row));
+  const fallbackTitle = rows.find((row) =>
+    !deadlineValues.has(row) &&
+    !/^(?:(?:due|deadline|time|subject|course|posted|by|at)\b|submit\s+by\b|(?:class\s+)?announcement\s*[:.!]?$)/i.test(row) &&
+    !subjects.some((item) => row.toLowerCase() === item.name.toLowerCase()));
+  const title = (labeledTitle ?? fallbackTitle ?? '').replace(/^(?:task|assignment|title)\s*:\s*/i, '');
+  return { ...blankTask, title: title.slice(0, 200), subject: subject?.id ?? general.id,
     date, time, notes: text.slice(0, 4000) };
 }
 
