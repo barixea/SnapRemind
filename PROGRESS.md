@@ -10,5 +10,5 @@
 - **Verified offline OCR review.** The clear fixture produced `Submit UI wireframes`, `2026-12-12`, and `23:59` from an 11:59 PM deadline. A second fixture with office hours on a separate line left the task time blank and accepted a manual time of `17:00`.
 - **Verified saved attachments.** Saved the clear fixture under Mobile App Development, stopped and restarted the app, and reopened the original announcement from the task.
 - **Verified recovery and manual review.** With Android's **Don't keep activities** setting enabled, returning from the picker restored the preview. Both a blank image and a deliberately blurred image showed a no-text message and opened the editable review form. Restored the Android setting after the test.
-- **Recorded the demo.** [SnapRemind OCR demo](dist/SnapRemind-OCR-Demo.mp4) shows choosing a screenshot, extracting the deadline, saving the reviewed task, and opening the original image. The recording is a local build artifact ready to share with Neil.
+- **Recorded the demo.** [SnapRemind OCR demo](docs/SnapRemind-OCR-Demo.mp4) shows choosing a screenshot, extracting the deadline, saving the reviewed task, and opening the original image.
 - **Remaining checks.** Repeat the capture and review flow on a physical Android phone with Kim's announcement images. The emulator checks used temporary fixtures.
