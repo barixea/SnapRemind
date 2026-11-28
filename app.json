@@ -10,6 +10,6 @@
       "photosPermission": "Choose an announcement to attach to a task.",
       "cameraPermission": "Take a photo of an announcement to attach to a task.",
       "microphonePermission": false
-    }], "expo-notifications"]
+    }], "expo-notifications", "./withBundledAndroidOcr"]
   }
 }

@@ -11,7 +11,9 @@ npm ci
 npx expo run:android
 ```
 
-Use a native build for on-device OCR. On Android, Google Play Services may need an internet connection to download the text recognition model on first use. For local setup, see the [Expo Android build guide](https://docs.expo.dev/guides/local-app-development/).
+Use a native build for on-device OCR. The Android build includes the Latin-script text recognition model, so a fresh install can scan without downloading a model. For local setup, see the [Expo Android build guide](https://docs.expo.dev/guides/local-app-development/).
+
+If you generated the Android project before the OCR model was bundled, run `npx expo prebuild --platform android` before rebuilding.
 
 ## Test image capture
 
