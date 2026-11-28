@@ -1,0 +1,15 @@
+{
+  "expo": {
+    "name": "SnapRemind",
+    "slug": "snapremind",
+    "version": "0.1.0",
+    "userInterfaceStyle": "automatic",
+    "android": { "package": "com.snapremind.app" },
+    "ios": { "bundleIdentifier": "com.snapremind.app" },
+    "plugins": [["expo-image-picker", {
+      "photosPermission": "Choose an announcement to attach to a task.",
+      "cameraPermission": "Take a photo of an announcement to attach to a task.",
+      "microphonePermission": false
+    }], "expo-notifications", "./withBundledAndroidOcr"]
+  }
+}
