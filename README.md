@@ -15,6 +15,8 @@ Use a native build for on-device OCR. The Android build includes the Latin-scrip
 
 If you generated the Android project before the OCR model was bundled, run `npx expo prebuild --platform android` before rebuilding.
 
+For a standalone APK and group testing, follow the [Android build and QA guide](docs/ANDROID-QA.md). From the project root, run `node --test` for the parser, storage, and reminder tests.
+
 ## Test image capture
 
 Run `node --test planner.test.mjs` to check the draft parser. On Android, test these cases with a native build:

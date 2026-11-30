@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  ActivityIndicator, Alert, BackHandler, Image, Modal, Platform, Pressable, ScrollView, StatusBar,
+  ActivityIndicator, Alert, AppState, BackHandler, Image, Modal, Platform, Pressable, ScrollView, StatusBar,
   StyleSheet, Text, TextInput, useColorScheme, View,
 } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
@@ -9,10 +9,11 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Picker from 'expo-image-picker';
 import { Directory, File, Paths } from 'expo-file-system';
 import { extractTextFromImage, isSupported } from 'expo-text-extractor';
-import { canScheduleReminders, syncReminder } from './reminders';
+import { readReminderPermission, reconcileReminders } from './reminders';
 import {
-  blankTask, dateKey, draftFromText, emptyData, formatDue, isOverdue, makeId, monthDays, parseDate, reminderDate, validateTask,
+  blankTask, dateKey, draftFromText, formatDue, isOverdue, makeId, monthDays, parseDate, reminderDate, validateTask,
 } from './planner.mjs';
+import { parseSavedPlanner } from './planner-storage.mjs';
 
 const storageKey = 'snapremind.planner.v1';
 const reminderOptions = [[null, 'None'], [0, 'At deadline'], [60, '1 hour before'], [1440, '1 day before']];
@@ -34,6 +35,11 @@ export default function App() {
 function Planner() {
   const systemTheme = useColorScheme();
   const [data, setData] = useState(null);
+  const [reminderSnapshot, setReminderSnapshot] = useState(null);
+  const currentData = useRef(null);
+  const writeQueue = useRef(Promise.resolve());
+  const reminderQueue = useRef(Promise.resolve());
+  const mounted = useRef(false);
   const loaded = data !== null;
   const [loadError, setLoadError] = useState(false);
   const [tab, setTab] = useState('Today');
@@ -49,7 +55,6 @@ function Planner() {
   const [now, setNow] = useState(() => new Date());
   const [selected, setSelected] = useState(() => dateKey(new Date()));
   const [month, setMonth] = useState(() => parseDate(dateKey(new Date()).slice(0, 7) + '-01'));
-  const busy = useRef(false);
   const saving = useRef(false);
   const picking = useRef(false);
   const reading = useRef(false);
@@ -68,16 +73,32 @@ function Planner() {
     setLoadError(false);
     try {
       const saved = await AsyncStorage.getItem(storageKey);
-      setData(saved ? JSON.parse(saved) : emptyData);
+      if (!mounted.current || currentData.current) return;
+      const next = parseSavedPlanner(saved);
+      currentData.current = next;
+      setData(next);
+      queueReminderSync();
     } catch {
-      setLoadError(true);
+      if (mounted.current && !currentData.current) setLoadError(true);
     }
   }
 
   useEffect(() => {
+    mounted.current = true;
     load();
     const interval = setInterval(() => setNow(new Date()), 30000);
-    return () => clearInterval(interval);
+    const subscription = AppState.addEventListener('change', (state) => {
+      if (state === 'active') {
+        setNow(new Date());
+        setReminderSnapshot(null);
+        queueReminderSync();
+      }
+    });
+    return () => {
+      mounted.current = false;
+      clearInterval(interval);
+      subscription.remove();
+    };
   }, []);
 
   useEffect(() => {
@@ -101,26 +122,72 @@ function Planner() {
     return () => { mounted = false; };
   }, [loaded]);
 
-  async function commit(change, reminderTask) {
-    if (busy.current) return false;
-    busy.current = true;
-    try {
-      const next = await change(data);
-      await AsyncStorage.setItem(storageKey, JSON.stringify(next));
-      setData(next);
-      if (reminderTask) {
-        try {
-          await syncReminder(reminderTask);
-        } catch {
-          Alert.alert('Could not update the device reminder', 'Your task changes were saved. Check notification settings and try saving again.');
+  function queueReminderSync({ taskId, requestPermission = false } = {}) {
+    // Read the latest committed tasks when this job starts, including after a permission dialog.
+    reminderQueue.current = reminderQueue.current.then(async () => {
+      if (!currentData.current || !mounted.current) return;
+      if (requestPermission) {
+        const task = currentData.current.tasks.find((item) => item.id === taskId);
+        if (task && !task.completed && reminderDate(task)?.getTime() > Date.now()) {
+          try {
+            await readReminderPermission({ request: true });
+          } catch {
+            // Reconciliation will check the current permission and report the outcome.
+          }
         }
       }
-      return true;
-    } catch {
-      Alert.alert('Could not save changes', 'Please try again.');
-      return false;
-    } finally {
-      busy.current = false;
+      if (!mounted.current) return;
+      const { tasks } = currentData.current;
+      let result;
+      try {
+        result = await reconcileReminders(tasks);
+      } catch {
+        result = { statuses: new Map(), allSucceeded: false };
+      }
+      if (mounted.current && currentData.current.tasks === tasks) {
+        setReminderSnapshot({ tasks, statuses: result.statuses });
+        if (taskId && !result.allSucceeded && !result.statuses.has(taskId)) {
+          Alert.alert('Could not update device reminders', 'Your changes were saved. SnapRemind will try again when you return to the app.');
+        }
+      }
+    });
+  }
+
+  function commit(change, reminderUpdate) {
+    const pending = writeQueue.current.then(async () => {
+      const current = currentData.current;
+      try {
+        const next = change(current);
+        if (next === current) return false;
+        await AsyncStorage.setItem(storageKey, JSON.stringify(next));
+        currentData.current = next;
+        if (mounted.current) setData(next);
+        if (next.tasks !== current.tasks) queueReminderSync(reminderUpdate);
+        return true;
+      } catch {
+        Alert.alert('Could not save changes', 'Please try again.');
+        return false;
+      }
+    });
+    writeQueue.current = pending;
+    return pending;
+  }
+
+  function reminderLabel(task) {
+    const date = reminderDate(task);
+    if (!date || task.completed) return null;
+    if (!(date.getTime() > now.getTime())) return 'Reminder time has passed';
+    if (reminderSnapshot?.tasks !== data.tasks) return 'Checking reminder…';
+    const status = reminderSnapshot.statuses.get(task.id);
+    switch (status?.state) {
+      case 'scheduled':
+        return 'Scheduled for ' + new Date(status.time).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+      case 'unavailable':
+        return 'Unavailable. Check device notification settings.';
+      case 'expired':
+        return 'Reminder time has passed';
+      default:
+        return 'Could not confirm the reminder on this device';
     }
   }
 
@@ -152,8 +219,11 @@ function Planner() {
   const dueToday = open.filter((task) => task.date === today && !isOverdue(task, now));
   const next = open.filter((task) => task.date > today).slice(0, 3);
 
-  function updateTask(task) {
-    return commit((current) => ({ ...current, tasks: current.tasks.map((item) => item.id === task.id ? task : item) }), typeof task.reminder === 'number' ? task : null);
+  function setTaskCompleted(id, completed) {
+    return commit((current) => ({
+      ...current,
+      tasks: current.tasks.map((task) => task.id === id ? { ...task, completed } : task),
+    }), { taskId: id });
   }
 
   function openTask(task) {
@@ -200,7 +270,7 @@ function Planner() {
   }
 
   async function saveTask() {
-    if (saving.current || busy.current) return;
+    if (saving.current) return;
     saving.current = true;
     try {
       await saveDraft();
@@ -213,23 +283,21 @@ function Planner() {
     const error = validateTask(draft);
     if (error) { Alert.alert('Check task details', error); return; }
     const task = { ...draft, title: draft.title.trim(), notes: draft.notes.trim(), id: draft.id ?? makeId() };
-    if (!task.completed && typeof task.reminder === 'number') {
-      if (!(reminderDate(task)?.getTime() > Date.now())) {
-        Alert.alert('Choose a future reminder', 'Change the deadline or select a later reminder.');
-        return;
-      }
-      try {
-        if (!(await canScheduleReminders())) {
-          Alert.alert('Notification access is off', 'Enable notifications in Settings or choose None to save without a reminder.');
-          return;
-        }
-      } catch {
-        Alert.alert('Could not check notification settings', 'Try again or choose None to save without a reminder.');
-        return;
-      }
-    }
+    if (!task.date || !task.time) task.reminder = null;
+    const requestPermission = !draft.id || task.reminder !== active?.reminder ||
+      task.date !== active?.date || task.time !== active?.time;
     let copied;
     const saved = await commit((current) => {
+      if (draft.id) {
+        if (!current.tasks.some((item) => item.id === task.id)) {
+          Alert.alert('Task is no longer available');
+          return current;
+        }
+        const tasks = current.tasks.map((item) => item.id === task.id
+          ? { ...item, ...task, completed: item.completed, image: item.image }
+          : item);
+        return { ...current, tasks };
+      }
       if (screen === 'review' && photo) {
         const directory = new Directory(Paths.document, 'announcements');
         directory.create({ idempotent: true, intermediates: true });
@@ -240,11 +308,8 @@ function Planner() {
         source.copy(destination);
         task.image = destination.uri;
       }
-      const tasks = draft.id
-        ? current.tasks.map((item) => item.id === task.id ? task : item)
-        : [...current.tasks, task];
-      return { ...current, tasks };
-    }, typeof task.reminder === 'number' || (screen === 'edit' && typeof active?.reminder === 'number') ? task : null);
+      return { ...current, tasks: [...current.tasks, task] };
+    }, { taskId: task.id, requestPermission });
     if (saved) {
       setPhoto(null);
       openTask(task);
@@ -257,7 +322,10 @@ function Planner() {
     Alert.alert('Delete this task?', task.title, [
       { text: 'Cancel', style: 'cancel' },
       { text: 'Delete', style: 'destructive', onPress: async () => {
-        if (await commit((current) => ({ ...current, tasks: current.tasks.filter((item) => item.id !== task.id) }), typeof task.reminder === 'number' ? { ...task, completed: true } : null)) {
+        if (await commit((current) => ({
+          ...current,
+          tasks: current.tasks.filter((item) => item.id !== task.id),
+        }), { taskId: task.id })) {
           if (task.image) {
             try { new File(task.image).delete(); } catch { /* The attachment may already be missing. */ }
           }
@@ -269,12 +337,14 @@ function Planner() {
 
   async function saveSubject() {
     const name = subjectForm.trim();
-    if (!name || data.subjects.some((subject) => subject.name.toLowerCase() === name.toLowerCase())) {
-      Alert.alert('Enter a unique subject name');
-      return;
-    }
     const subject = { id: makeId(), name };
-    if (await commit((current) => ({ ...current, subjects: [...current.subjects, subject] }))) {
+    if (await commit((current) => {
+      if (!name || current.subjects.some((item) => item.name.toLowerCase() === name.toLowerCase())) {
+        Alert.alert('Enter a unique subject name');
+        return current;
+      }
+      return { ...current, subjects: [...current.subjects, subject] };
+    })) {
       if (screen) setDraft((current) => ({ ...current, subject: subject.id }));
       setSubjectForm(null);
     }
@@ -291,7 +361,7 @@ function Planner() {
       backgroundColor: c.overdue, borderColor: c.overdue,
     }]}>
       <Pressable accessibilityRole="checkbox" accessibilityState={{ checked: task.completed }}
-        accessibilityLabel={task.title} style={styles.checkbox} onPress={() => updateTask({ ...task, completed: !task.completed })}>
+          accessibilityLabel={task.title} style={styles.checkbox} onPress={() => setTaskCompleted(task.id, !task.completed)}>
         <Ionicons size={24} color={task.completed ? c.accent : late ? c.danger : c.muted}
           name={task.completed ? 'checkbox' : 'square-outline'} />
       </Pressable>
@@ -374,7 +444,7 @@ function Planner() {
   }
 
   function back() {
-    if (picking.current || reading.current || busy.current || saving.current) return;
+    if (picking.current || reading.current || saving.current) return;
     if (screen === 'review') setScreen('capture');
     else if (screen === 'edit') setScreen('details');
     else {
@@ -422,7 +492,7 @@ function Planner() {
       </View>
       {heading('Remind me')}
       <View style={styles.chips}>{reminderOptions.map(([offset, label]) => {
-        const checked = (draft.reminder ?? null) === offset;
+        const checked = (draft.date && draft.time ? draft.reminder ?? null : null) === offset;
         const disabled = offset !== null && (!draft.date || !draft.time);
         return <Pressable key={label} accessibilityRole="button" accessibilityState={{ selected: checked, disabled }}
           disabled={disabled} onPress={() => setDraft((current) => ({ ...current, reminder: offset }))}
@@ -435,24 +505,27 @@ function Planner() {
       {button('Save task', saveTask, { primary: true })}
     </>;
 
-    if (screen === 'details' && active) return <>
-      {title(active.title)}
-      {muted(active.completed ? 'Completed' : isOverdue(active, now) ? 'Overdue' : 'Open')}
-      <View style={[styles.card, panel]}>
-        {heading('Subject')}{muted(subjectName(active.subject))}
-        {heading('Due date')}{muted(formatDue(active))}
-        {!!reminderDate(active) && !active.completed && <>
-          {heading('Reminder')}
-          {muted(reminderDate(active).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }))}
-        </>}
-        {!!active.notes && <>{heading('Notes')}<Text style={{ color: c.text }}>{active.notes}</Text></>}
-      </View>
-      {!!active.image && button('Open original announcement', () => setViewImage(active.image), { icon: 'image-outline' })}
-      {button(active.completed ? 'Reopen task' : 'Mark completed',
-        () => updateTask({ ...active, completed: !active.completed }), { primary: true })}
-      {button('Edit task', () => { setDraft({ ...active }); setScreen('edit'); })}
-      {button('Delete task', () => deleteTask(active), { danger: true })}
-    </>;
+    if (screen === 'details' && active) {
+      const reminder = reminderLabel(active);
+      return <>
+        {title(active.title)}
+        {muted(active.completed ? 'Completed' : isOverdue(active, now) ? 'Overdue' : 'Open')}
+        <View style={[styles.card, panel]}>
+          {heading('Subject')}{muted(subjectName(active.subject))}
+          {heading('Due date')}{muted(formatDue(active))}
+          {reminder && <>
+            {heading('Reminder')}
+            <Text accessibilityLiveRegion="polite" style={{ color: c.muted, lineHeight: 20 }}>{reminder}</Text>
+          </>}
+          {!!active.notes && <>{heading('Notes')}<Text style={{ color: c.text }}>{active.notes}</Text></>}
+        </View>
+        {!!active.image && button('Open original announcement', () => setViewImage(active.image), { icon: 'image-outline' })}
+        {button(active.completed ? 'Reopen task' : 'Mark completed',
+          () => setTaskCompleted(active.id, !active.completed), { primary: true })}
+        {button('Edit task', () => { setDraft({ ...active }); setScreen('edit'); })}
+        {button('Delete task', () => deleteTask(active), { danger: true })}
+      </>;
+    }
 
     if (tab === 'Today') return <>
       {title('Your day, in focus.')}
@@ -506,7 +579,10 @@ function Planner() {
           <Text style={[styles.brandName, { color: c.text }]}>SnapRemind</Text>
         </View>}
         <Pressable accessibilityRole="button" accessibilityLabel={theme === 'dark' ? 'Use light theme' : 'Use dark theme'}
-          onPress={() => commit((current) => ({ ...current, theme: theme === 'dark' ? 'light' : 'dark' }))}
+            onPress={() => commit((current) => {
+              const currentTheme = current.theme ?? systemTheme;
+              return { ...current, theme: currentTheme === 'dark' ? 'light' : 'dark' };
+            })}
           style={[styles.theme, { backgroundColor: c.panel }]}>
           <Ionicons name={theme === 'dark' ? 'sunny-outline' : 'moon-outline'} size={21} color={c.muted} />
         </Pressable>
