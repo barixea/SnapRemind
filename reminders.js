@@ -1,4 +1,5 @@
 import { Platform } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Notifications from 'expo-notifications';
 import { createReminderService } from './reminder-scheduling.mjs';
 
@@ -8,4 +9,4 @@ Notifications.setNotificationHandler({
   }),
 });
 
-export const { readReminderPermission, reconcileReminders } = createReminderService(Notifications, Platform.OS);
+export const { readReminderPermission, reconcileReminders } = createReminderService(Notifications, Platform.OS, AsyncStorage);

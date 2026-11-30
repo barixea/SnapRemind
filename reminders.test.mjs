@@ -20,6 +20,7 @@ function queuedReminder(value = task, overrides = {}) {
 function makeService(queued = []) {
   const pending = new Map(queued.map((item) => [item.identifier, item]));
   const calls = [];
+  const saved = new Map();
   const state = {
     channel: { importance: 3 },
     permission: granted,
@@ -28,6 +29,7 @@ function makeService(queued = []) {
     rejectCancellation: false,
     rejectList: false,
     rejectPermission: false,
+    rejectRetryWrite: false,
   };
   const notifications = {
     AndroidImportance: { NONE: 0, DEFAULT: 3 },
@@ -72,8 +74,17 @@ function makeService(queued = []) {
       return identifier;
     },
   };
+  const storage = {
+    getItem: async (key) => saved.get(key) ?? null,
+    setItem: async (key, value) => {
+      if (state.rejectRetryWrite) throw Error('retry write failed');
+      saved.set(key, value);
+    },
+  };
+  const restart = () => createReminderService(notifications, 'android', storage, () => now);
   return {
-    ...createReminderService(notifications, 'android', () => now),
+    ...restart(),
+    restart,
     calls,
     pending,
     state,
@@ -207,6 +218,41 @@ test('replaces a failed registration still listed after its cleanup failed', asy
   assert.equal(retry.allSucceeded, true);
   assert.equal(retry.statuses.get(task.id).state, 'scheduled');
   assert.deepEqual(service.mutations().slice(-2), [['cancel', 'task-one'], ['schedule', 'task-one']]);
+});
+
+test('replaces a failed registration after a restart when cleanup also failed', async () => {
+  const service = makeService();
+  service.state.rejectSchedule = true;
+  service.state.rejectCancellation = true;
+  const failed = await service.reconcileReminders([task]);
+  assert.equal(failed.statuses.get(task.id).state, 'unscheduled');
+  assert.equal(service.pending.size, 1);
+
+  service.state.rejectSchedule = false;
+  service.state.rejectCancellation = false;
+  service.calls.length = 0;
+  const recovered = await service.restart().reconcileReminders([task]);
+  assert.deepEqual(service.mutations(), [['cancel', 'task-one'], ['schedule', 'task-one']]);
+  assert.equal(recovered.statuses.get(task.id).state, 'scheduled');
+  assert.equal(recovered.allSucceeded, true);
+
+  service.calls.length = 0;
+  await service.restart().reconcileReminders([task]);
+  assert.deepEqual(service.mutations(), []);
+});
+
+test('waits to schedule until the retry marker can be saved', async () => {
+  const service = makeService();
+  service.state.rejectRetryWrite = true;
+  const failed = await service.reconcileReminders([task]);
+  assert.equal(failed.statuses.get(task.id).state, 'unscheduled');
+  assert.equal(failed.allSucceeded, false);
+  assert.deepEqual(service.mutations(), []);
+
+  service.state.rejectRetryWrite = false;
+  const recovered = await service.restart().reconcileReminders([task]);
+  assert.equal(recovered.statuses.get(task.id).state, 'scheduled');
+  assert.deepEqual(service.mutations(), [['schedule', 'task-one']]);
 });
 
 test('does not overwrite a current alarm when the queue or permissions are temporarily unreadable', async () => {

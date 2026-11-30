@@ -12,3 +12,11 @@
 - **Verified recovery and manual review.** With Android's **Don't keep activities** setting enabled, returning from the picker restored the preview. Both a blank image and a deliberately blurred image showed a no-text message and opened the editable review form. Restored the Android setting after the test.
 - **Recorded the demo.** [SnapRemind OCR demo](docs/SnapRemind-OCR-Demo.mp4) shows choosing a screenshot, extracting the deadline, saving the reviewed task, and opening the original image.
 - **Remaining checks.** Repeat the capture and review flow on a physical Android phone with Kim's announcement images. The emulator checks used temporary fixtures.
+
+## November 30, 2026 · Reminder restart fix
+
+- Based the fix on Neil's storage and reminders branch at `7dccab8`.
+- SnapRemind now records reminder registration attempts in local storage before handing them to Android or iOS. If registration or cleanup fails, the app retries the uncertain request after restart before reporting it as scheduled.
+- The restart regression test failed on Neil's original code and passed with the fix. All 23 automated tests passed, including a check that scheduling waits until the retry record can be saved.
+- Expo exported the Android JavaScript bundle successfully.
+- Physical Android checks are still pending, including background delivery and cancellation.
