@@ -19,4 +19,5 @@
 - SnapRemind now records reminder registration attempts in local storage before handing them to Android or iOS. If registration or cleanup fails, the app retries the uncertain request after restart before reporting it as scheduled.
 - The restart regression test failed on Neil's original code and passed with the fix. All 23 automated tests passed, including a check that scheduling waits until the retry record can be saved.
 - Expo exported the Android JavaScript bundle successfully.
+- Louie confirmed SnapRemind launches on the Android Studio emulator from the combined fix branch.
 - Physical Android checks are still pending, including background delivery and cancellation.
